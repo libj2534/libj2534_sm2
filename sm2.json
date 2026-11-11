@@ -1,0 +1,12 @@
+{
+  "NAME": "Scanmatik SM2 PRO",
+  "VENDOR": "Scanmatik",
+  "FUNCTION_LIB": "~/.passthru/libj2534_sm2.so",
+  "CAN": true,
+  "CAN_PS": true,
+  "SW_CAN_PS": true,
+  "ISO9141": true,
+  "ISO9141_PS": true,
+  "ISO14230": true,
+  "ISO14230_PS": true
+}
