@@ -15,16 +15,20 @@ Bench-tested against a T8 on HS-CAN and an OG 9-5 DICE on K-line:
 - `CAN` on 6/14, `CAN_PS` on 6/14, 3/11, 12/13, 13/12, `SW_CAN_PS` on pin 1
 - `ISO9141` and `ISO14230` on 7 (K) and 15 (L), the `_PS` forms on any K pin (1-3, 6-15) with or without an L pin
 - `FAST_INIT`. `FIVE_BAUD_INIT` is in but not bench-tested yet
-- PASS and BLOCK filters. On CAN they run in the SM2's firmware on the CAN id (64 per channel), on K-line in the driver
+- PASS and BLOCK filters. On CAN they run in the SM2's firmware on the CAN id (64 per channel), on K-line and J1850 in the driver
 - `READ_VBATT`, `GET_CONFIG` / `SET_CONFIG` (`DATA_RATE`, `LOOPBACK`, `J1962_PINS`, `P1_MAX`, `P3_MIN`, `P4_MIN`, `TIDLE`, `TINIL`, `TWUP`, `W0`-`W5`, `PARITY`, `DATA_BITS`, `FIVE_BAUD_MOD`, `SW_CAN_HS_DATA_RATE`), `CLEAR_TX_BUFFER`, `CLEAR_RX_BUFFER`, `CLEAR_MSG_FILTERS`
 
-Not yet: ISO15765, periodic messages, `SW_CAN_HV_TX`, programming voltage. `SW_CAN_HS` / `SW_CAN_NS` only change the speed for now.
+`J1850VPW` (GM Class 2) on pin 2, bench-tested against two other VPW nodes: 10.4k, and 4x with `DATA_RATE` 41600 at connect or switched on an open channel. Messages up to 4128 bytes for 4x block transfers (nothing over 11 bytes tried yet). `LOOPBACK` comes from the SM2's own echo of what it sent. Received frames come without the CRC (`ExtraDataIndex` = `DataSize`), same as the vendor DLL.
+
+Not yet: ISO15765, periodic messages, `J1850PWM`, `SW_CAN_HV_TX`, programming voltage. `SW_CAN_HS` / `SW_CAN_NS` only change the speed for now.
 
 ## Hardware limits
 
 The SM2 PRO has two CAN controllers. SW-CAN (pin 1) and HS-CAN (6/14) share one, MS-CAN and 12/13 have the other. So SW-CAN and HS-CAN can't be open at the same time, the second connect gets `ERR_CHANNEL_IN_USE`. That's the hardware, the firmware refuses it and the Windows driver does the same.
 
 There's one K-line UART, so one K-line channel at a time and on one K pin. If your modules sit on both 7 and 8 (OG 9-5) bridge the pins, same as with a KKL cable.
+
+J1850 has its own controller, so a `J1850VPW` channel can be open next to CAN and K-line. Only pin 2 can't be shared: K-line on pin 2 and J1850 exclude each other.
 
 ## Firmware
 

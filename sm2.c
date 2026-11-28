@@ -3,8 +3,8 @@
  *
  * Talks to the device through usbdevfs (vendor class 20a2:0001, bulk OUT 0x02 / IN 0x81).
  * Speaks the protocol of main firmware 0x1070 (Scanmatik software 2.21.32).
- * Raw CAN (CAN, CAN_PS, SW_CAN_PS) with filtering in the firmware, and K-line
- * (ISO9141, ISO14230 and their _PS forms) with fast and five baud init.
+ * Raw CAN (CAN, CAN_PS, SW_CAN_PS) with filtering in the firmware, K-line
+ * (ISO9141, ISO14230 and their _PS forms) with fast and five baud init, and J1850VPW.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -37,13 +37,16 @@
 #define POLL_US 2000
 #define SHUTTLE_MAX 250	 /* CAN frames asked for per 0x1C */
 #define UART_WORDS 0x200 /* words asked for per 0x1D */
+#define J1850_RX_MAX 256 /* records asked for per 0x1E */
 #define KMSG_MAX 4128
+#define J1850_MSG_MAX 4128
 
 #define CMD_INFO 0x83
 #define CMD_START 0x88
 #define CMD_VBATT 0x20
 #define CMD_CAN_SHUTTLE 0x1C
 #define CMD_UART_SHUTTLE 0x1D
+#define CMD_J1850_SHUTTLE 0x1E
 #define CMD_FAST_INIT 0x10
 #define CMD_FIVE_BAUD 0x04
 #define CMD_CFG0 0x50 /* global (UART) + CAN controller 0 */
@@ -54,12 +57,22 @@
 #define GLOBAL_LEN 0x78
 #define UART_AT 0x11 /* UART block inside the 0x50 global bytes */
 #define UART_LEN 27
+#define J1850_AT 0x2C /* J1850 block inside the 0x50 global bytes */
+#define J1850_LEN 0x2D
+#define J1850_PINS 0x0200
+#define J1850_REC 15
+#define J1850_SEG 12 /* data bytes per record */
+#define J1850_TX_MAX ((MAX_FRAME - 3) / J1850_REC)
 #define SECTION_LEN 0xB8
 #define FILTER_LEN 0x3B
 #define REC_29BIT 0x20000000u /* id word bit in a frame record */
 #define W_DATA 0x8000		  /* UART word: data byte */
 #define W_END 0x1000		  /* UART word: end of message */
 #define W_BREAK 0x4000		  /* UART word: break */
+#define JF_ECHO 0x01		  /* J1850 record: our own transmitted frame */
+#define JF_FIRST 0x02		  /* J1850 record: first, middle and last part of a frame over 12 bytes */
+#define JF_MORE 0x04
+#define JF_LAST 0x08
 
 struct filter
 {
@@ -79,8 +92,9 @@ struct chan
 	uint32_t hs_rate;
 	/* K-line, J2534 units: P* in 0.5 ms, the rest in ms */
 	uint32_t p1max, p3min, p4min, tidle, tinil, twup, w[6], parity, databits, fbmod;
-	uint8_t rx[KMSG_MAX];
+	uint8_t rx[KMSG_MAX]; /* K-line message or long J1850 frame being put together */
 	size_t rxn;
+	uint8_t seg; /* J1850: flags of the first record of that frame */
 	struct timespec last;
 	struct filter f[NFILT];
 	PASSTHRU_MSG *q;
@@ -98,6 +112,8 @@ static struct
 	struct chan ch[NCHAN];
 	struct chan *owner[NCTRL];
 	struct chan *kline;
+	struct chan *j1850;
+	unsigned j1850_room; /* records the firmware takes, from the last 0x1E status block */
 	pthread_t th;
 	struct timespec t0;
 	uint8_t buf[MAX_FRAME + 64];
@@ -220,6 +236,7 @@ static const struct
 
 static int is_can(uint32_t proto) { return proto == CAN || proto == CAN_PS || proto == SW_CAN_PS; }
 static int is_kline(uint32_t proto) { return proto == ISO9141 || proto == ISO14230 || proto == ISO9141_PS || proto == ISO14230_PS; }
+static int is_j1850(uint32_t proto) { return proto == J1850VPW; }
 
 static unsigned section(uint8_t *s, int ctrl)
 {
@@ -274,12 +291,26 @@ static void uart_block(uint8_t *b)
 	put16(b + 0x16, p1);
 }
 
-/* Send the whole configuration: UART and the three CAN controllers. g.mu held. */
+/* J1850 block: mode 0x20 is VPW, 0x40 the 4x speed */
+static void j1850_block(uint8_t *b)
+{
+	const struct chan *c = g.j1850;
+	memset(b, 0, J1850_LEN);
+	if (!c)
+		return;
+	b[0] = 1;
+	b[1] = c->baud > 24000 ? 0x60 : 0x20;
+	put16(b + 0x27, 10);
+	put16(b + 0x29, 10);
+}
+
+/* Send the whole configuration: UART, J1850 and the three CAN controllers. g.mu held. */
 static int32_t config(void)
 {
 	static uint8_t p[GLOBAL_LEN + SECTION_LEN + NFILT * FILTER_LEN];
 	memset(p, 0, GLOBAL_LEN);
 	uart_block(p + UART_AT);
+	j1850_block(p + J1850_AT);
 	int32_t rc = xact(CMD_CFG0, p, GLOBAL_LEN + section(p + GLOBAL_LEN, 0), NULL);
 	if (!rc)
 		rc = xact(CMD_CFG1, p, section(p, 1), NULL);
@@ -288,7 +319,7 @@ static int32_t config(void)
 	return rc;
 }
 
-/* 0x53: bit 2c / 2c+1 are TX / RX of FIFO c; UART is FIFO 0, CAN controller n is FIFO n + 2 */
+/* 0x53: bit 2c / 2c+1 are TX / RX of FIFO c; UART is FIFO 0, J1850 FIFO 1, CAN controller n FIFO n + 2 */
 static int32_t fifo_clear(int fifo, int tx, int rx)
 {
 	uint8_t m[2];
@@ -296,10 +327,10 @@ static int32_t fifo_clear(int fifo, int tx, int rx)
 	return xact(CMD_CLEAR, m, 2, NULL);
 }
 
-static void push(struct chan *c, uint32_t status, const uint8_t *d, uint32_t n)
+static PASSTHRU_MSG *push(struct chan *c, uint32_t status, const uint8_t *d, uint32_t n)
 {
 	if (c->len == RXQ_MAX)
-		return;
+		return NULL;
 	PASSTHRU_MSG *m = &c->q[(c->head + c->len) % RXQ_MAX];
 	m->ProtocolID = c->proto;
 	m->RxStatus = status;
@@ -310,6 +341,7 @@ static void push(struct chan *c, uint32_t status, const uint8_t *d, uint32_t n)
 	memcpy(m->Data, d, n);
 	c->len++;
 	pthread_cond_broadcast(&g.rx);
+	return m;
 }
 
 static int has_pass(const struct chan *c)
@@ -320,7 +352,7 @@ static int has_pass(const struct chan *c)
 	return 0;
 }
 
-/* K-line: the firmware does not filter the UART, so match here */
+/* K-line and J1850: the firmware filters CAN only, so match here */
 static int passes(const struct chan *c, const uint8_t *d, uint32_t n)
 {
 	int pass = 0;
@@ -447,6 +479,77 @@ static int32_t uart_shuttle(const uint8_t *tx, unsigned n)
 	return rc;
 }
 
+/* A J1850 frame as the firmware hands it over. Its length leaves out the CRC (checked, it follows the
+ * data in the record), like the vendor DLL; extra was 0 on every frame seen. g.mu held. */
+static void j1850_msg(struct chan *c, uint8_t flags, const uint8_t *d, uint32_t n, uint32_t extra)
+{
+	int echo = flags & JF_ECHO;
+	if (echo ? !c->loopback : !passes(c, d, n))
+		return;
+	PASSTHRU_MSG *m = push(c, echo ? TX_MSG_TYPE : 0, d, n);
+	if (m)
+		m->ExtraDataIndex = n > extra ? n - extra : 0;
+}
+
+/* Received record [flags][length][extra][12 data bytes]. g.mu held. */
+static void j1850_rx(struct chan *c, const uint8_t *r)
+{
+	uint8_t f = r[0];
+	unsigned n = r[1] > J1850_SEG ? J1850_SEG : r[1];
+	if (!(f & (JF_FIRST | JF_MORE | JF_LAST)))
+	{
+		c->seg = 0;
+		j1850_msg(c, f, r + 3, n, r[2]);
+		return;
+	}
+	if (f & JF_FIRST)
+	{
+		c->seg = f;
+		c->rxn = 0;
+	}
+	else if (!(c->seg & JF_FIRST) || ((c->seg ^ f) & JF_ECHO) || c->rxn + n > sizeof c->rx)
+	{
+		c->seg = 0;
+		return;
+	}
+	memcpy(c->rx + c->rxn, r + 3, n);
+	c->rxn += n;
+	if (f & JF_LAST)
+	{
+		c->seg = 0;
+		j1850_msg(c, f, c->rx, c->rxn, r[2]);
+	}
+}
+
+/* Transmit record i of m: 12 data bytes each, the firmware adds the CRC */
+static void j1850_rec(uint8_t *e, const PASSTHRU_MSG *m, unsigned i)
+{
+	uint32_t off = i * J1850_SEG, k = m->DataSize - off > J1850_SEG ? J1850_SEG : m->DataSize - off;
+	memset(e, 0, J1850_REC);
+	if (m->DataSize > J1850_SEG)
+		e[0] = !off ? JF_FIRST : off + k < m->DataSize ? JF_MORE : JF_LAST;
+	e[1] = k;
+	memcpy(e + 3, m->Data + off, k);
+}
+
+/* Send records first..first+n-1 of m (may be none) and take in what was received. g.mu held. */
+static int32_t j1850_shuttle(const PASSTHRU_MSG *m, unsigned first, unsigned n)
+{
+	static uint8_t p[3 + J1850_TX_MAX * J1850_REC];
+	p[0] = n != 0;
+	put16(p + 1, J1850_RX_MAX);
+	for (unsigned i = 0; i < n; i++)
+		j1850_rec(p + 3 + i * J1850_REC, m, first + i);
+	unsigned rn;
+	int32_t rc = xact(CMD_J1850_SHUTTLE, p, 3 + n * J1850_REC, &rn);
+	if (rc || rn < 0x14)
+		return rc;
+	g.j1850_room = get16(g.buf + 0x10);
+	for (unsigned off = 0x14; g.j1850 && off + J1850_REC <= rn; off += J1850_REC)
+		j1850_rx(g.j1850, g.buf + off);
+	return rc;
+}
+
 static void *rx_loop(void *arg)
 {
 	(void)arg;
@@ -458,6 +561,8 @@ static void *rx_loop(void *arg)
 				can_shuttle(i, NULL, 0);
 		if (g.kline && !g.lost)
 			uart_shuttle(NULL, 0);
+		if (g.j1850 && !g.lost)
+			j1850_shuttle(NULL, 0, 0);
 		pthread_mutex_unlock(&g.mu);
 		usleep(POLL_US);
 		pthread_mutex_lock(&g.mu);
@@ -510,7 +615,7 @@ static void dev_close(void) /* g.mu held */
 	if (!g.lost)
 	{
 		memset(g.owner, 0, sizeof g.owner);
-		g.kline = NULL;
+		g.kline = g.j1850 = NULL;
 		config();
 	}
 	unsigned intf = 0;
@@ -574,7 +679,7 @@ J2534_API int32_t PassThruOpen(void *pName, uint32_t *pDeviceID)
 	if (rc && g.lost)
 		goto bad;
 	memset(g.owner, 0, sizeof g.owner);
-	g.kline = NULL;
+	g.kline = g.j1850 = NULL;
 	if ((rc = config()))
 		goto bad;
 	g.stop = 0;
@@ -604,6 +709,12 @@ static void chan_free(struct chan *c) /* g.mu held */
 	if (g.kline == c)
 	{
 		g.kline = NULL;
+		changed = 1;
+	}
+	if (g.j1850 == c)
+	{
+		fifo_clear(1, 1, 0);
+		g.j1850 = NULL;
 		changed = 1;
 	}
 	if (changed)
@@ -686,6 +797,11 @@ static int32_t assign_can(struct chan *c, uint32_t pins) /* g.mu held */
 
 static int kpin_ok(uint32_t p) { return p >= 1 && p <= 15 && p != 4 && p != 5; }
 
+static int kline_on(uint32_t pins, uint32_t flags, uint32_t pin)
+{
+	return (pins >> 8 & 0xff) == pin || (!(flags & ISO9141_K_LINE_ONLY) && (pins & 0xff) == pin);
+}
+
 /* K on pins >> 8, L on pins & 0xff (0 = none). g.mu held. */
 static int32_t assign_kline(struct chan *c, uint32_t pins)
 {
@@ -696,6 +812,8 @@ static int32_t assign_kline(struct chan *c, uint32_t pins)
 		return fail(ERR_CHANNEL_IN_USE, "the K-line UART is used by another channel");
 	if (c->pins)
 		return fail(ERR_PIN_INVALID, "Specified channel pins already assigned");
+	if (g.j1850 && kline_on(pins, c->flags, J1850_PINS >> 8))
+		return fail(ERR_PIN_INVALID, "Another channel is already using these pins");
 	c->pins = pins;
 	g.kline = c;
 	int32_t rc = config();
@@ -704,6 +822,27 @@ static int32_t assign_kline(struct chan *c, uint32_t pins)
 	if (rc)
 	{
 		g.kline = NULL;
+		c->pins = 0;
+		config();
+	}
+	return rc;
+}
+
+static int32_t assign_j1850(struct chan *c) /* g.mu held */
+{
+	if (g.kline && kline_on(g.kline->pins, g.kline->flags, J1850_PINS >> 8))
+		return fail(ERR_PIN_INVALID, "Another channel is already using these pins");
+	c->pins = J1850_PINS;
+	g.j1850 = c;
+	g.j1850_room = 0;
+	int32_t rc = config();
+	if (!rc)
+		rc = fifo_clear(1, 1, 1);
+	if (!rc)
+		rc = j1850_shuttle(NULL, 0, 0);
+	if (rc)
+	{
+		g.j1850 = NULL;
 		c->pins = 0;
 		config();
 	}
@@ -721,6 +860,8 @@ static int can_baud_ok(uint32_t b)
 
 static int baud_ok(const struct chan *c, uint32_t b)
 {
+	if (is_j1850(c->proto))
+		return b >= 10000 && b <= 42000;
 	return is_can(c->proto) ? can_baud_ok(b) : b >= 300 && b <= 250000;
 }
 
@@ -736,13 +877,13 @@ J2534_API int32_t PassThruConnect(uint32_t DeviceID, uint32_t ProtocolID, uint32
 		rc = fail(ERR_INVALID_DEVICE_ID, "invalid DeviceID %u", DeviceID);
 		goto out;
 	}
-	int kl = is_kline(ProtocolID);
-	if (!is_can(ProtocolID) && !kl)
+	int kl = is_kline(ProtocolID), jv = is_j1850(ProtocolID);
+	if (!is_can(ProtocolID) && !kl && !jv)
 	{
 		rc = fail(ERR_INVALID_PROTOCOL_ID, "protocol 0x%x not supported", ProtocolID);
 		goto out;
 	}
-	if (Flags & ~(kl ? ISO9141_NO_CHECKSUM | ISO9141_K_LINE_ONLY : CAN_29BIT_ID | CAN_ID_BOTH))
+	if (Flags & ~(kl ? ISO9141_NO_CHECKSUM | ISO9141_K_LINE_ONLY : jv ? 0 : CAN_29BIT_ID | CAN_ID_BOTH))
 	{
 		rc = fail(ERR_INVALID_FLAGS, "flags 0x%x", Flags);
 		goto out;
@@ -750,6 +891,11 @@ J2534_API int32_t PassThruConnect(uint32_t DeviceID, uint32_t ProtocolID, uint32
 	if (kl && g.kline)
 	{
 		rc = fail(ERR_CHANNEL_IN_USE, "the K-line UART is used by another channel");
+		goto out;
+	}
+	if (jv && g.j1850)
+	{
+		rc = fail(ERR_CHANNEL_IN_USE, "the J1850 controller is used by another channel");
 		goto out;
 	}
 	for (int i = 0; i < NCHAN && !c; i++)
@@ -787,6 +933,8 @@ J2534_API int32_t PassThruConnect(uint32_t DeviceID, uint32_t ProtocolID, uint32
 		rc = assign_can(c, 0x060E);
 	else if (ProtocolID == ISO9141 || ProtocolID == ISO14230)
 		rc = assign_kline(c, 0x070F);
+	else if (jv)
+		rc = assign_j1850(c);
 	if (rc)
 	{
 		free(c->q);
@@ -869,9 +1017,9 @@ static int32_t msg_check(const struct chan *c, const PASSTHRU_MSG *m)
 {
 	if (m->ProtocolID != c->proto)
 		return fail(ERR_MSG_PROTOCOL_ID, "message ProtocolID 0x%x on a 0x%x channel", m->ProtocolID, c->proto);
-	if (is_kline(c->proto))
+	if (!is_can(c->proto))
 	{
-		if (!m->DataSize || m->DataSize > KMSG_MAX - 1)
+		if (!m->DataSize || m->DataSize > (is_kline(c->proto) ? KMSG_MAX - 1 : J1850_MSG_MAX))
 			return fail(ERR_INVALID_MSG, "Invalid DataLen");
 		return STATUS_NOERROR;
 	}
@@ -914,6 +1062,38 @@ static int32_t kline_write(struct chan *c, const PASSTHRU_MSG *m)
 	return uart_shuttle(b, n);
 }
 
+/* One J1850 message, as many records as the firmware has room for per 0x1E. g.mu held. */
+static int32_t j1850_write(struct chan *c, const PASSTHRU_MSG *m)
+{
+	unsigned nr = (m->DataSize + J1850_SEG - 1) / J1850_SEG;
+	for (unsigned i = 0, waited = 0; i < nr;)
+	{
+		unsigned k = nr - i;
+		if (k > g.j1850_room)
+			k = g.j1850_room;
+		if (k > J1850_TX_MAX)
+			k = J1850_TX_MAX;
+		if (k)
+		{
+			int32_t rc = j1850_shuttle(m, i, k);
+			if (rc)
+				return rc;
+			i += k;
+			waited = 0;
+			continue;
+		}
+		/* the receive thread's shuttles bring the room back */
+		if (waited++ > 2000)
+			return fail(ERR_TIMEOUT, "J1850 transmit queue stays full");
+		pthread_mutex_unlock(&g.mu);
+		usleep(1000);
+		pthread_mutex_lock(&g.mu);
+		if (g.lost || g.j1850 != c)
+			return fail(ERR_DEVICE_NOT_CONNECTED, "channel gone");
+	}
+	return STATUS_NOERROR;
+}
+
 J2534_API int32_t PassThruWriteMsgs(uint32_t ChannelID, PASSTHRU_MSG *pMsg, uint32_t *pNumMsgs, uint32_t Timeout)
 {
 	(void)Timeout;
@@ -935,13 +1115,18 @@ J2534_API int32_t PassThruWriteMsgs(uint32_t ChannelID, PASSTHRU_MSG *pMsg, uint
 			k = want - sent > 64 ? 64 : want - sent;
 			rc = can_shuttle(c->ctrl, pMsg + sent, k);
 		}
+		else if (is_j1850(c->proto))
+		{
+			rc = j1850_write(c, pMsg + sent);
+		}
 		else
 		{
 			rc = kline_write(c, pMsg + sent);
 		}
 		if (rc)
 			break;
-		for (unsigned i = 0; c->loopback && i < k; i++)
+		/* J1850 loopback is the firmware's echo, see j1850_msg */
+		for (unsigned i = 0; c->loopback && !is_j1850(c->proto) && i < k; i++)
 			push(c, TX_MSG_TYPE | (pMsg[sent + i].TxFlags & CAN_29BIT_ID), pMsg[sent + i].Data, pMsg[sent + i].DataSize);
 		sent += k;
 	}
@@ -1103,7 +1288,7 @@ static uint32_t *kparam(struct chan *c, uint32_t p)
 
 static int32_t set_param(struct chan *c, uint32_t p, uint32_t v) /* g.mu held */
 {
-	int live = is_can(c->proto) ? c->ctrl >= 0 : g.kline == c;
+	int live = is_can(c->proto) ? c->ctrl >= 0 : is_kline(c->proto) ? g.kline == c : g.j1850 == c;
 	switch (p)
 	{
 	case DATA_RATE:
@@ -1117,7 +1302,7 @@ static int32_t set_param(struct chan *c, uint32_t p, uint32_t v) /* g.mu held */
 		c->loopback = v;
 		return STATUS_NOERROR;
 	case J1962_PINS:
-		if (c->proto == CAN || c->proto == ISO9141 || c->proto == ISO14230)
+		if (c->proto == CAN || c->proto == ISO9141 || c->proto == ISO14230 || is_j1850(c->proto))
 			return fail(ERR_NOT_SUPPORTED, "J1962_PINS is for _PS protocols");
 		return is_can(c->proto) ? assign_can(c, v) : assign_kline(c, v);
 	}
@@ -1137,7 +1322,7 @@ static int32_t set_param(struct chan *c, uint32_t p, uint32_t v) /* g.mu held */
 		}
 		return fail(ERR_NOT_SUPPORTED, "parameter 0x%x not supported", p);
 	}
-	uint32_t *slot = kparam(c, p);
+	uint32_t *slot = is_kline(c->proto) ? kparam(c, p) : NULL;
 	if (!slot)
 		return fail(ERR_NOT_SUPPORTED, "parameter 0x%x not supported", p);
 	if ((p == PARITY && v > 2) || (p == DATA_BITS && v > 1) || (p == FIVE_BAUD_MOD && v > 3) || v > 0xffff)
@@ -1264,9 +1449,9 @@ J2534_API int32_t PassThruIoctl(uint32_t ChannelID, uint32_t IoctlID, void *pInp
 	struct chan *c = chan_get(ChannelID, &rc);
 	if (!c)
 		goto out;
-	int kl = is_kline(c->proto);
-	int live = kl ? g.kline == c : c->ctrl >= 0;
-	int fifo = kl ? 0 : c->ctrl + 2;
+	int kl = is_kline(c->proto), jv = is_j1850(c->proto);
+	int live = kl ? g.kline == c : jv ? g.j1850 == c : c->ctrl >= 0;
+	int fifo = kl ? 0 : jv ? 1 : c->ctrl + 2;
 	SCONFIG_LIST *l = pInput;
 	switch (IoctlID)
 	{
@@ -1288,12 +1473,13 @@ J2534_API int32_t PassThruIoctl(uint32_t ChannelID, uint32_t IoctlID, void *pInp
 	case CLEAR_RX_BUFFER:
 		c->head = c->len = 0;
 		c->rxn = 0;
+		c->seg = 0;
 		if (live)
 			rc = fifo_clear(fifo, 0, 1);
 		break;
 	case CLEAR_MSG_FILTERS:
 		memset(c->f, 0, sizeof c->f);
-		if (!kl && live)
+		if (is_can(c->proto) && live)
 			rc = config();
 		break;
 	case CLEAR_PERIODIC_MSGS:
