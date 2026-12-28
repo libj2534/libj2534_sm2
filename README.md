@@ -50,3 +50,7 @@ sudo udevadm trigger
 ```
 
 `PassThruOpen` takes the first SM2 it finds in `/sys/bus/usb/devices`, or `pName` / `$SM2_DEVICE` if it's a `/dev/bus/usb/BBB/DDD` path.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
