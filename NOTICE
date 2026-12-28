@@ -1,5 +1,5 @@
 libj2534_sm2 — a native Linux J2534 pass-thru driver for the Scanmatik SM2 PRO
-Copyright 2026 CMS DriveTech AB, Sweden
+Copyright 2026 roffe
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use
 these files except in compliance with the License. You may obtain a copy of the
